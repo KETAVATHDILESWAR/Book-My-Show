@@ -1,112 +1,183 @@
-(without K8S Stage)
+
 pipeline {
     agent any
+
+    options {
+        timestamps()
+        timeout(time: 60, unit: 'MINUTES')
+    }
+
     tools {
         jdk 'jdk17'
         nodejs 'node23'
     }
+
     environment {
-        SCANNER_HOME = tool 'sonar-scanner'
+        IMAGE_NAME = 'dileswarketavath/bms'
+        APP_DIR = 'bookmyshow-app'
     }
+
     stages {
+
         stage('Clean Workspace') {
             steps {
                 cleanWs()
             }
         }
-        stage('Checkout from Git') {
+
+        stage('Git Checkout') {
             steps {
-                git branch: 'main', url: 'https://github.com/KETAVATHDILESWAR/Book-My-Show.git'
-                sh 'ls -la'  // Verify files after checkout
+                git branch: 'main',
+                    url: 'https://github.com/KETAVATHDILESWAR/Book-My-Show.git'
             }
         }
+
         stage('SonarQube Analysis') {
             steps {
-                withSonarQubeEnv('sonar-server') {
-                    sh ''' 
-                    $SCANNER_HOME/bin/sonar-scanner -Dsonar.projectName=BMS \
-                    -Dsonar.projectKey=BMS 
-                    '''
-                }
-            }
-        }
-        stage('Quality Gate') {
-            steps {
                 script {
-                    waitForQualityGate abortPipeline: false, credentialsId: 'Sonar-token'
-                }
-            }
-        }
-        stage('Install Dependencies') {
-            steps {
-                sh '''
-                cd bookmyshow-app
-                ls -la  # Verify package.json exists
-                if [ -f package.json ]; then
-                    rm -rf node_modules package-lock.json  # Remove old dependencies
-                    npm install  # Install fresh dependencies
-                else
-                    echo "Error: package.json not found in bookmyshow-app!"
-                    exit 1
-                fi
-                '''
-            }
-        }
-        stage('OWASP FS Scan') {
-            steps {
-                dependencyCheck additionalArguments: '--scan ./ --disableYarnAudit --disableNodeAudit', odcInstallation: 'DP-Check'
-                dependencyCheckPublisher pattern: '**/dependency-check-report.xml'
-            }
-        }
-        stage('Trivy FS Scan') {
-            steps {
-                sh 'trivy fs . > trivyfs.txt'
-            }
-        }
-        stage('Docker Build & Push') {
-            steps {
-                script {
-                    withDockerRegistry(credentialsId: 'docker', toolName: 'docker') {
-                        sh ''' 
-                        echo "Building Docker image..."
-                        docker build --no-cache -t dileswarketavath/bms:latest -f bookmyshow-app/Dockerfile bookmyshow-app
+                    def scannerHome = tool 'sonar-scanner'
 
-                        echo "Pushing Docker image to registry..."
-                        docker push dileswarketavath/bms:latest
-                        '''
+                    withSonarQubeEnv('sonar-server') {
+                        sh """
+                            ${scannerHome}/bin/sonar-scanner \
+                            -Dsonar.projectName=BMS \
+                            -Dsonar.projectKey=BMS \
+                            -Dsonar.sources=bookmyshow-app \
+                            -Dsonar.exclusions=**/node_modules/**,**/build/**
+                        """
                     }
                 }
             }
         }
+
+        stage('Quality Gate') {
+            steps {
+                timeout(time: 10, unit: 'MINUTES') {
+                    waitForQualityGate(
+                        abortPipeline: true,
+                        credentialsId: 'Sonar-token'
+                    )
+                }
+            }
+        }
+
+        stage('Install Dependencies') {
+            steps {
+                dir("${APP_DIR}") {
+                    sh '''
+                        test -f package.json
+
+                        if [ -f package-lock.json ]; then
+                            npm ci
+                        else
+                            npm install
+                        fi
+                    '''
+                }
+            }
+        }
+
+        stage('OWASP Dependency Check') {
+            steps {
+                dependencyCheck(
+                    additionalArguments: '--scan ./bookmyshow-app --disableYarnAudit --disableNodeAudit',
+                    odcInstallation: 'DP-Check'
+                )
+
+                dependencyCheckPublisher(
+                    pattern: '**/dependency-check-report.xml'
+                )
+            }
+        }
+
+        stage('Trivy File System Scan') {
+            steps {
+                sh '''
+                    trivy fs \
+                    --skip-dirs bookmyshow-app/node_modules \
+                    --format table \
+                    --output trivyfs.txt \
+                    --exit-code 1 \
+                    --severity HIGH,CRITICAL .
+                '''
+            }
+        }
+
+        stage('Docker Build') {
+            steps {
+                sh '''
+                    docker build --no-cache \
+                    -t ${IMAGE_NAME}:${BUILD_NUMBER} \
+                    -t ${IMAGE_NAME}:latest \
+                    -f ${APP_DIR}/Dockerfile \
+                    ${APP_DIR}
+                '''
+            }
+        }
+
+        stage('Trivy Image Scan') {
+            steps {
+                sh '''
+                    trivy image \
+                    --format table \
+                    --output trivyimage.txt \
+                    --exit-code 1 \
+                    --severity HIGH,CRITICAL \
+                    ${IMAGE_NAME}:${BUILD_NUMBER}
+                '''
+            }
+        }
+
+        stage('Docker Push') {
+            steps {
+                withDockerRegistry(
+                    credentialsId: 'docker',
+                    url: 'https://index.docker.io/v1/'
+                ) {
+                    sh '''
+                        docker push ${IMAGE_NAME}:${BUILD_NUMBER}
+                        docker push ${IMAGE_NAME}:latest
+                    '''
+                }
+            }
+        }
+
         stage('Deploy to Container') {
             steps {
-                sh ''' 
-                echo "Stopping and removing old container..."
-                docker stop bms || true
-                docker rm bms || true
+                sh '''
+                    docker rm -f bms || true
 
-                echo "Running new container on port 3000..."
-                docker run -d --restart=always --name bms -p 3000:3000 dileswarketavath/bms:latest
+                    docker run -d \
+                    --restart=always \
+                    --name bms \
+                    -p 3000:3000 \
+                    ${IMAGE_NAME}:${BUILD_NUMBER}
 
-                echo "Checking running containers..."
-                docker ps -a
+                    sleep 10
 
-                echo "Fetching logs..."
-                sleep 5  # Give time for the app to start
-                docker logs bms
+                    docker ps
+                    docker logs --tail 50 bms
                 '''
             }
         }
     }
+
     post {
         always {
-            emailext attachLog: true,
-                subject: "'${currentBuild.result}'",
-                body: "Project: ${env.JOB_NAME}<br/>" +
-                      "Build Number: ${env.BUILD_NUMBER}<br/>" +
-                      "URL: ${env.BUILD_URL}<br/>",
-                to: 'dilludillu161@gmail.com',
-                attachmentsPattern: 'trivyfs.txt,trivyimage.txt'
+            script {
+                mail(
+                    to: 'dilludillu161@gmail.com',
+                    subject: "${currentBuild.currentResult}: BMS-APP Build #${BUILD_NUMBER}",
+                    body: """
+                    BookMyShow CI/CD Pipeline Report
+
+                    Project: ${JOB_NAME}
+                    Build Number: ${BUILD_NUMBER}
+                    Status: ${currentBuild.currentResult}
+                    Build URL: ${BUILD_URL}
+                    """
+                )
+            }
         }
     }
 }
